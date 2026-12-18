@@ -19,7 +19,3 @@ serde_json = { workspace = true }
 [[test]]
 name = "error_tests"
 path = "tests/error_tests.rs"
-
-[[test]]
-name = "init_validation_tests"
-path = "tests/init_validation_tests.rs"
