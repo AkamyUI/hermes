@@ -6,6 +6,9 @@ use soroban_sdk::{
 
 mod migrate;
 
+// Export validation function for external use
+pub use migrate::validate_migration_manifest;
+
 #[contracttype]
 #[derive(Clone)]
 pub enum DataKey {
@@ -32,6 +35,8 @@ pub enum ContractError {
     InvalidMigrationData = 6,
     /// Storage migration failed
     MigrationFailed = 7,
+    /// Migration manifest schema validation failed
+    InvalidMigrationManifest = 8,
 }
 
 /// Migration metadata stored per version upgrade

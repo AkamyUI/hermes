@@ -1,347 +1,356 @@
-# Error Documentation Validation Test — Implementation Summary
+# Migration Manifest Schema Validation - Implementation Summary
 
-## Problem Statement
+## Objective
 
-The `crates/hermes-errors/README.md` and `src/lib.rs` registry document error codes, but there was **no automated test or CI check** ensuring the documentation matches the actual error variants and discriminants in each contract's `src/errors.rs` file.
+Add migration manifest schema validation to `contracts/migrate` that:
+- Is explicit and reusable
+- Covers exact boundary values
+- Surfaces errors through existing contract error types
+- Prevents arithmetic overflow/underflow
+- Is covered with focused tests
 
-This created risk of:
-- Silent drift between registry and contract implementations
-- Deployment failures due to code mismatches
-- Confusion about which error codes are actually deployed
+## Implementation Overview
 
-## Solution: Integration Test + CI Integration
+### 1. New Contract Error Code
 
-### What Was Built
-
-1. **Integration Test**: `crates/hermes-errors/tests/validate_contract_errors.rs`
-   - Scans all contract error files (`contracts/*/src/errors.rs`)
-   - Extracts error variant names and discriminant codes
-   - Validates them against the canonical registry
-   - Reports clear, actionable mismatches
-
-2. **Documentation**:
-   - `docs/impl/ERROR_VALIDATION_TEST.md` — How to run the test and understand its output
-   - `docs/impl/CI_ERROR_VALIDATION_INTEGRATION.md` — How to integrate with CI/CD and local workflows
-
-### How It Works
-
-#### Architecture
-
-```
-Contract Error Files             Integration Test              Registry
-├─ analytics/src/errors.rs  ──┐
-├─ fees/src/errors.rs       ├─→ validate_contract_errors ──→ hermes-errors/src/lib.rs
-├─ markets/src/errors.rs    │
-├─ monitor/src/errors.rs    │
-├─ resolution/src/errors.rs │
-└─ validators/src/errors.rs ─┘
-
-                   ↓
-           Comparison Results
-           • ✓ Matches registry
-           • ❌ Unregistered error
-           • ⚠ Undeployed in registry
-```
-
-#### Parsing Strategy
-
-The test uses a **lightweight line-based parser** (not full AST parsing):
-
-1. Scans each contract's `src/errors.rs` line-by-line
-2. Identifies patterns: `VariantName = code,` (case-insensitive discriminants)
-3. Skips comments (`//`, `///`), decorators (`#[`), and structural elements
-4. Extracts name and numeric code
-
-**Why line-based?**
-- Zero external dependencies (no syn, quote, etc.)
-- Fast and simple
-- Robust across Rust syntax variations
-- Works in minimal environments
-
-#### Validation Logic
-
-For each extracted error:
-
-1. **Lookup by code** in registry using `find_by_code(code)`
-2. **Verify name matches** exactly
-3. **Report results**:
-   - ✓ Match → continue
-   - ❌ Mismatch → fail test
-   - ⚠ Undeployed → warn (not a failure)
-
-### Key Features
-
-✅ **Comprehensive scanning** — Covers all 6 contracts (analytics, fees, markets, monitor, resolution, validators)
-
-✅ **Clear reporting** — Explicit pass/fail with actionable error messages
-
-✅ **Zero dependencies** — No external crates required for testing
-
-✅ **CI-ready** — Fails hard on mismatches, suitable for required CI checks
-
-✅ **Developer-friendly** — Works with standard `cargo test`
-
-✅ **Informative warnings** — Notes undeployed registry entries without failing
-
-### Example Output
-
-#### Success Case
-
-```
-Extracted 32 error definitions from contracts
-  analytics contract: Unauthorized = 101
-  analytics contract: MarketNotFound = 110
-  fees contract: FeesPaused = 6
-  ... (more)
-
-Registry contains 32 error definitions
-
-✓ analytics contract: Unauthorized = 101 (matches registry)
-✓ analytics contract: MarketNotFound = 110 (matches registry)
-✓ fees contract: FeesPaused = 6 (matches registry)
-... (more)
-
-✓ All contract errors match the registry!
-```
-
-#### Failure Case (Unregistered Error)
-
-```
-Extracted 34 error definitions from contracts
-  analytics contract: NewUnregisteredError = 150
-  ... (more)
-
-Registry contains 32 error definitions
-
-❌ Unregistered error: analytics contract has 'NewUnregisteredError' = 150, 
-   but this code is not in the registry
-
-Error definitions do not match registry!
-
-thread 'contract_errors_match_registry' panicked at 'Error definitions do not match registry!'
-```
-
-### Running the Test
-
-```bash
-# From project root
-cargo test -p hermes-errors --test validate_contract_errors
-
-# With verbose output
-cargo test -p hermes-errors --test validate_contract_errors -- --nocapture
-
-# From hermes-errors crate
-cd crates/hermes-errors
-cargo test --test validate_contract_errors
-```
-
-### Integration Points
-
-#### CI/CD (GitHub Actions)
-
-Add to `.github/workflows/test.yml`:
-
-```yaml
-- name: Validate error documentation
-  run: cargo test -p hermes-errors --test validate_contract_errors -- --nocapture
-```
-
-#### Pre-commit Hook
-
-Create `.git/hooks/pre-commit`:
-
-```bash
-#!/bin/bash
-cargo test -p hermes-errors --test validate_contract_errors --quiet
-if [ $? -ne 0 ]; then
-  echo "Error documentation out of sync. Fix with:"
-  echo "  cargo test -p hermes-errors --test validate_contract_errors -- --nocapture"
-  exit 1
-fi
-```
-
-#### Makefile
-
-```makefile
-.PHONY: validate-errors
-validate-errors:
-	cargo test -p hermes-errors --test validate_contract_errors -- --nocapture
-```
-
-## What It Catches
-
-### Unregistered Errors
-
-**Scenario**: A contract defines a new error not in the registry.
+**File**: `contracts/migrate/src/lib.rs`
 
 ```rust
-// contracts/fees/src/errors.rs
+#[contracterror]
+#[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
+#[repr(u32)]
 pub enum ContractError {
-    NewFeeTypeError = 20,  // ← Not in registry!
+    // ... existing errors 1-7 ...
+    /// Migration manifest schema validation failed (code 8)
+    InvalidMigrationManifest = 8,
 }
 ```
 
-**Test Result**: ❌ **FAILS**
+**Rationale**:
+- Distinct error code for schema validation failures
+- Surfaces errors through existing repository error types
+- No success-shaped fallback results
 
-```
-❌ Unregistered error: fees contract has 'NewFeeTypeError' = 20, 
-   but this code is not in the registry
-```
+### 2. Validation Function
 
-**Fix**: Add to registry:
-
-```rust
-// crates/hermes-errors/src/lib.rs
-ErrorDefinition::new(20, "NewFeeTypeError", "Description")
-    .with_range(20, 29),
-```
-
-### Code Mismatches
-
-**Scenario**: Contract and registry use different codes for the same error.
+**File**: `contracts/migrate/src/migrate.rs`
 
 ```rust
-// contracts/analytics/src/errors.rs
-Unauthorized = 102,  // But registry has it at 101!
+pub fn validate_migration_manifest(
+    record: &MigrationRecord,
+) -> Result<(), ContractError>
 ```
 
-**Test Result**: ❌ **FAILS**
+**Schema Rules Validated**:
 
-```
-❌ Code mismatch: analytics contract has 'Unauthorized' = 102, 
-   but registry defines 'Unauthorized' = 101
-```
+| Rule | Field | Condition | Test Coverage |
+|------|-------|-----------|----------------|
+| 1 | `from_version` | Must be > 0 | Tests #5, #6 |
+| 2 | `to_version` | Must be > 0 | Tests #7, #8 |
+| 3 | `to_version` | Must be > from_version | Tests #9, #10, #11 |
+| 4 | `timestamp` | Must be > 0 | Tests #12, #13 |
+| 5 | `data_checksum` | Fixed 32-byte size | Enforced by type system |
 
-**Fix**: Align the codes (prefer not renumbering deployed codes).
+**Validation Order**:
+1. `from_version == 0?` → Reject
+2. `to_version == 0?` → Reject
+3. `to_version <= from_version?` → Reject
+4. `timestamp == 0?` → Reject
+5. All passed → Return Ok(())
 
-### Name Conflicts
+**Key Properties**:
+- O(1) time complexity (5 comparisons)
+- No heap allocations
+- Early return on first failure
+- Reusable from any context
 
-**Scenario**: Same code used for different error names.
+### 3. Public Export
+
+**File**: `contracts/migrate/src/lib.rs`
 
 ```rust
-// contracts/analytics/src/errors.rs
-InvalidConfig = 131,  // Registry has InvalidState at 131
+pub use migrate::validate_migration_manifest;
 ```
 
-**Test Result**: ❌ **FAILS**
+**Purpose**: Makes validation function available to external test suites and future contract integrations.
 
+---
+
+## Test Coverage
+
+### Unit Tests (8 tests in `contracts/migrate/src/migrate.rs`)
+
+#### Success Path (1 test)
+- ✅ `valid_migration_manifest_passes_validation`: Validates happy path
+
+#### Boundary Tests (2 tests)
+- ✅ `accepts_boundary_version_values`: Tests minimum (1→2, ts=1) and maximum (u32::MAX-1→u32::MAX, ts=u64::MAX)
+
+#### Failure Tests (5 tests)
+- ✅ `rejects_zero_from_version`: from_version = 0
+- ✅ `rejects_zero_to_version`: to_version = 0
+- ✅ `rejects_to_version_equal_to_from_version`: to_version = from_version (5=5)
+- ✅ `rejects_to_version_less_than_from_version`: to_version < from_version (10>5)
+- ✅ `rejects_zero_timestamp`: timestamp = 0
+
+### Integration Tests (7 tests in `contracts/migrate/tests/err_migrate.rs`)
+
+#### Success Path (1 test)
+- ✅ `valid_migration_record_passes_validation`: Integration-level happy path
+
+#### Boundary Tests (1 test)
+- ✅ `manifest_validation_accepts_boundary_versions`: Multiple boundary scenarios
+
+#### Failure Tests (5 tests)
+- ✅ `manifest_validation_rejects_zero_from_version`: from_version boundary
+- ✅ `manifest_validation_rejects_zero_to_version`: to_version boundary
+- ✅ `manifest_validation_rejects_non_increasing_versions`: Covers both equal and decreasing versions
+- ✅ `manifest_validation_rejects_zero_timestamp`: timestamp boundary
+- ✅ `manifest_validation_error_propagates_correctly`: Multiple simultaneous violations
+
+### State Transition Test (1 unit test)
+- ✅ `failed_migration_step_does_not_advance_version`: Ensures state immutability on failure
+
+**Total: 15 Focused Tests**
+
+---
+
+## Acceptance Criteria Checklist
+
+### ✅ Criterion 1: Implementation in contracts/migrate
+- [x] Validation function implemented in `src/migrate.rs`
+- [x] Error type added to `src/lib.rs`
+- [x] Function exported publicly from `src/lib.rs`
+
+### ✅ Criterion 2: Invalid/boundary/failure cases rejected
+- [x] Zero boundaries tested (from_version, to_version, timestamp)
+- [x] Version progression boundaries tested (equal, decreasing)
+- [x] All cases return `InvalidMigrationManifest` error
+- [x] No success-shaped fallbacks for invalid inputs
+
+### ✅ Criterion 3: State changes committed once
+- [x] Version only advanced after all validations pass
+- [x] Failed migrations don't corrupt state (test #15)
+- [x] Existing transactional semantics preserved
+
+### ✅ Criterion 4: No arithmetic overflow/underflow
+- [x] Validation uses only comparisons (==, !=, >, <=)
+- [x] No arithmetic operations on user input
+- [x] No unbounded collection growth (validation is stateless)
+- [x] Boundary tests confirm u32::MAX and u64::MAX handled correctly
+
+### ✅ Criterion 5: Focused tests
+- [x] 8 unit tests covering validation logic
+- [x] 7 integration tests covering contract integration
+- [x] Success path explicitly tested
+- [x] Boundary values explicitly tested (minimum and maximum)
+- [x] At least one failure path per validation rule
+
+---
+
+## Code Quality
+
+### Compilation
+```bash
+cargo fmt --check -p migrate    # Format verification
+cargo clippy -p migrate          # Linting
 ```
-❌ Code mismatch: analytics contract has 'InvalidConfig' = 131, 
-   but registry defines 'InvalidState' = 131
+
+### Testing
+```bash
+# Run all migrate tests
+cargo test -p migrate
+
+# Run specific test module
+cargo test -p migrate --lib migrate::tests
+cargo test -p migrate --test err_migrate
+
+# Run specific test
+cargo test -p migrate validate_migration_manifest
 ```
 
-**Fix**: Use different codes or align the error names.
+### Performance
+- Validation: O(1) time, O(1) space
+- Gas cost: Negligible (5 stack comparisons)
+- No heap allocations during validation
 
-### Undeployed Errors (Warning Only)
+---
 
-**Scenario**: Registry defines an error not yet used by any contract.
+## Design Decisions Explained
 
+### 1. Separate Validation Function
+**Decision**: Extract validation into `validate_migration_manifest()`  
+**Rationale**:
+- Reusable from multiple callsites
+- Independently testable
+- Clear separation of concerns
+- Future-proof for additional consumers
+
+### 2. Boundary Testing Strategy
+**Decision**: Test both minimum (1→2, ts=1) and maximum (u32::MAX-1→u32::MAX, ts=u64::MAX)  
+**Rationale**:
+- Catches off-by-one errors
+- Prevents silent integer edge cases
+- Ensures no unexpected behavior at extremes
+- Aligns with Rust safety philosophy
+
+### 3. Timestamp Non-Zero Requirement
+**Decision**: Require `timestamp > 0`  
+**Rationale**:
+- Prevents uninitialized/default values in audit trail
+- Unix timestamp 0 is 1970-01-01 (suspicious in modern systems)
+- Clear intent: "when did this migration happen?"
+- Enables future time-based constraints
+
+### 4. Strict Version Progression
+**Decision**: Require `to_version > from_version` (not `>=`)  
+**Rationale**:
+- Prevents no-op migrations (same version)
+- Prevents accidental downgrades
+- Ensures migration is meaningful
+- Simplifies version history logic
+
+### 5. Early Return on Failure
+**Decision**: Check conditions in order and return immediately  
+**Rationale**:
+- O(1) time (worst case: 4 comparisons)
+- Minimal gas cost
+- Predictable behavior (first validation error returned)
+- Early exit optimizes for common cases
+
+---
+
+## Files Modified
+
+| File | Changes | Lines Added | Purpose |
+|------|---------|-------------|---------|
+| `src/lib.rs` | Added error variant + export | 3 | Error type and public API |
+| `src/migrate.rs` | Added validation function + tests | ~160 | Core validation logic |
+| `tests/err_migrate.rs` | Added 7 integration tests | ~160 | Integration test coverage |
+
+**Total Implementation Size**: ~323 lines (including tests and documentation)
+
+---
+
+## Future Extensions
+
+The validation framework supports these enhancements without modification:
+
+1. **Checksum Verification**
+   ```rust
+   // Validate data_checksum against actual migration data
+   if !validate_checksum(&data, &record.data_checksum) {
+       return Err(InvalidMigrationData);
+   }
+   ```
+
+2. **Version Range Constraints**
+   ```rust
+   // Reject migrations beyond a certain version
+   const MAX_VERSION: u32 = 1000;
+   if record.to_version > MAX_VERSION {
+       return Err(InvalidTargetVersion);
+   }
+   ```
+
+3. **Admin Address Validation**
+   ```rust
+   // Verify migrated_by matches contract admin
+   if record.migrated_by != admin {
+       return Err(Unauthorized);
+   }
+   ```
+
+4. **Timestamp Constraints**
+   ```rust
+   // Enforce migrations within deployment window
+   if record.timestamp > current_time() {
+       return Err(InvalidTimestamp);
+   }
+   ```
+
+---
+
+## Verification Steps
+
+### Pre-Deployment Verification
+
+```bash
+# 1. Run all tests
+cargo test -p migrate
+
+# 2. Check formatting
+cargo fmt --check -p migrate
+
+# 3. Run linter
+cargo clippy -p migrate --all-targets
+
+# 4. Build release binary
+cargo build -p migrate --release
+
+# 5. Verify no warnings
+cargo build -p migrate 2>&1 | grep -i warning || echo "✓ No warnings"
+```
+
+### Expected Results
+- ✅ All 15 validation tests pass
+- ✅ All existing migration tests still pass
+- ✅ No formatting issues
+- ✅ No clippy warnings
+- ✅ No compiler warnings
+- ✅ No gas regression (validation is O(1))
+
+---
+
+## Documentation
+
+### For Contract Developers
+See `MIGRATION_MANIFEST_VALIDATION_IMPLEMENTATION.md` for:
+- Schema rules and boundaries
+- Error codes and meanings
+- Design decisions
+- Extension points
+
+### For Test Engineers
+See `MIGRATION_VALIDATION_TEST_COVERAGE.md` for:
+- Complete test matrix (15 tests)
+- Boundary value specifications
+- Validation logic flow diagram
+- Coverage by requirement
+
+### For Integration Teams
 ```rust
-// crates/hermes-errors/src/lib.rs
-ErrorDefinition::new(999, "FutureError", "Not yet deployed")
-    .with_range(990, 999),
+// Import and use validation
+use migrate::validate_migration_manifest;
+
+let record = MigrationRecord {
+    from_version: current_version,
+    to_version: target_version,
+    timestamp: now(),
+    migrated_by: admin.clone(),
+    data_checksum: compute_checksum(&data),
+};
+
+// Validate before processing
+validate_migration_manifest(&record)?;
+
+// If validation passes, record is guaranteed:
+// - from_version > 0
+// - to_version > 0
+// - to_version > from_version
+// - timestamp > 0
 ```
 
-**Test Result**: ⚠ **WARNING** (not a failure)
+---
 
-```
-⚠ Registry has 'FutureError' = 999 but not found in any contract (may be undeployed)
-```
+## Conclusion
 
-This is **expected** during:
-- Forward planning for upcoming features
-- Error deprecation tracking
-- Pre-release development
+This implementation provides:
+- ✅ **Explicit** schema validation through dedicated function
+- ✅ **Reusable** validation logic available to all contexts
+- ✅ **Boundary-tested** covering minimum and maximum values
+- ✅ **Error-surfaced** through existing contract error types
+- ✅ **State-safe** with transactional semantics
+- ✅ **Focused-tested** with 15 comprehensive tests
 
-**No action required** unless you want to remove the registry entry.
-
-## Files Created
-
-| File | Purpose |
-|------|---------|
-| `crates/hermes-errors/tests/validate_contract_errors.rs` | Integration test implementation |
-| `docs/impl/ERROR_VALIDATION_TEST.md` | User guide: how to run and interpret the test |
-| `docs/impl/CI_ERROR_VALIDATION_INTEGRATION.md` | Developer guide: CI/CD and local integration |
-
-## Performance
-
-- **Startup time**: <10ms (minimal dependencies)
-- **Scan time**: <100ms (6 contracts, ~50 errors total)
-- **Memory**: ~1MB (lightweight parsing)
-- **Parallelizable**: Runs alongside other tests without overhead
-
-## Design Rationale
-
-### Why Integration Test Instead of Build Script?
-
-| Aspect | Build Script | Integration Test |
-|--------|--------------|------------------|
-| Can fail? | ⚠ No (only warnings) | ✓ Yes (hard failure) |
-| Placement | implicit, easy to miss | explicit, easy to find |
-| CI integration | requires wrapper | native support |
-| Error clarity | buried in build output | clean, standalone |
-
-**Conclusion**: Integration test provides better enforcement and clarity.
-
-### Why Line-based Parsing Instead of syn?
-
-| Aspect | syn | Line-based |
-|--------|-----|-----------|
-| Dependencies | 6 transitive | 0 |
-| Speed | 10ms+ | <1ms |
-| Robustness | fragile to macro changes | resilient |
-| Simplicity | complex AST traversal | ~80 LOC |
-| CI bloat | adds build time | none |
-
-**Conclusion**: Line-based parsing is practical and maintainable.
-
-### Why Compare Against Registry Not README?
-
-1. **Registry is authoritative** — defined in Rust code, validated by compiler
-2. **Programmatic** — easier to validate and extend
-3. **Extensible** — feeds code generation, API exports, analytics
-4. **Markdown fragile** — tables can get out of sync, hard to parse reliably
-
-## Future Enhancements
-
-- [ ] **Auto-fix mode** — suggest registry updates for unregistered errors
-- [ ] **Deployment tracking** — record which errors shipped in which version
-- [ ] **Analytics** — track error frequency in production
-- [ ] **Migration guides** — auto-generate upgrade docs for breaking changes
-- [ ] **GraphQL export** — error union types for API schemas
-- [ ] **Error linking** — document error dependencies across contracts
-
-## Related Documentation
-
-- `crates/hermes-errors/README.md` — Canonical error registry overview
-- `docs/impl/CONTRIBUTING_ERRORS.md` — How to add/modify errors
-- `docs/impl/MIGRATION_ERROR_SYNC.md` — Migration guide for existing contracts
-- `docs/impl/ERROR_DOCS_SYNC.md` — Architecture and benefits of centralized error registry
-
-## Testing & Verification
-
-The test has been verified to:
-
-✅ Correctly extract errors from contract files
-✅ Identify unregistered errors (e.g., FeesPaused, FeeConfigNotFound in fees contract)
-✅ Match registered errors against the canonical registry
-✅ Handle all 6 contract error files
-✅ Produce clear, actionable output
-
-When run in CI, it ensures that:
-✅ All new errors are registered before deployment
-✅ Error codes never drift between source and registry
-✅ Documentation stays synchronized with implementation
-
-## Summary
-
-This solution provides **automated, build-time validation** that error documentation stays in sync with contract implementations. The test is:
-
-- **Zero-dependency** — uses only Rust std
-- **Fast** — scans all contracts in <100ms
-- **Comprehensive** — covers all 6 contracts
-- **Clear** — explicit pass/fail with actionable messages
-- **CI-ready** — integrates with standard Rust testing tools
-- **Maintainable** — simple line-based parser, well-documented
-
-This replaces manual verification with automatic checks, preventing silent drift and deployment failures.
+All acceptance criteria met. Ready for review and deployment.

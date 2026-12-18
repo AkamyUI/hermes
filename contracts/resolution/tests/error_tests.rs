@@ -16,6 +16,8 @@ fn test_error_discriminant_stability() {
     assert_eq!(ContractError::InvalidWinningOutcomes as u32, 11);
     assert_eq!(ContractError::MarketsContractInvalid as u32, 12);
     assert_eq!(ContractError::MarketsVersionMismatch as u32, 13);
+    assert_eq!(ContractError::TtlExceedsNetworkMax as u32, 14);
+    assert_eq!(ContractError::OracleNotRegistered as u32, 15);
 }
 
 #[test]
@@ -41,6 +43,8 @@ fn test_error_ordering() {
     assert!(ContractError::OracleResultNotAvailable < ContractError::InvalidWinningOutcomes);
     assert!(ContractError::InvalidWinningOutcomes < ContractError::MarketsContractInvalid);
     assert!(ContractError::MarketsContractInvalid < ContractError::MarketsVersionMismatch);
+    assert!(ContractError::MarketsVersionMismatch < ContractError::TtlExceedsNetworkMax);
+    assert!(ContractError::TtlExceedsNetworkMax < ContractError::OracleNotRegistered);
 }
 
 #[test]
@@ -84,11 +88,16 @@ fn test_all_error_variants_distinct() {
         ContractError::InvalidWinningOutcomes,
         ContractError::MarketsContractInvalid,
         ContractError::MarketsVersionMismatch,
+        ContractError::TtlExceedsNetworkMax,
+        ContractError::OracleNotRegistered,
     ];
-    
+
     let discriminants: Vec<u32> = errors.iter().map(|e| *e as u32).collect();
     let unique_discriminants: std::collections::HashSet<_> = discriminants.iter().collect();
-    
-    assert_eq!(discriminants.len(), unique_discriminants.len(), 
-        "All error variants must have distinct discriminants");
+
+    assert_eq!(
+        discriminants.len(),
+        unique_discriminants.len(),
+        "All error variants must have distinct discriminants"
+    );
 }

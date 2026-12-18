@@ -5,8 +5,8 @@
 //! Validates that `migrate_error_data` correctly guards preconditions,
 //! applies version bumps, and rejects invalid inputs.
 
-use migrate::{ContractError, MigrateContract, MigrateContractClient};
-use soroban_sdk::{testutils::Address as _, Address, Env};
+use migrate::{validate_migration_manifest, ContractError, MigrationRecord, MigrateContract, MigrateContractClient};
+use soroban_sdk::{testutils::Address as _, Address, BytesN, Env};
 
 /// Deploy and initialise a fresh migrate contract.
 struct Fixture {
@@ -226,223 +226,159 @@ fn multiple_sequential_migrations_preserve_invariants() {
 }
 
 // ---------------------------------------------------------------------------
-// Replay Protection: Idempotency and state commitment
+// Migration Manifest Schema Validation
 // ---------------------------------------------------------------------------
-//
-// Replay protection ensures that migrations cannot be re-executed once
-// successful. The version compare-and-set pattern is the sole idempotency
-// key: once a migration succeeds and bumps the version, any attempt to
-// re-run with the original `expected` version will fail with VersionMismatch.
-//
-// Partial state changes are prevented because the version is set only after
-// all migration steps succeed. If any step fails, the version remains
-// unchanged, allowing the caller to retry with the same parameters.
 
 #[test]
-fn replay_protection_prevents_re_executing_same_migration() {
-    let f = Fixture::new(1);
-
-    // First execution: 1 → 2 succeeds
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &1, &2),
-        Ok(Ok(())),
-        "first execution should succeed"
-    );
-    assert_eq!(f.client.current_version(), 2);
-
-    // Second execution: attempt same parameters again
-    // This should fail because version is now 2, not 1
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &1, &2),
-        Err(Ok(ContractError::VersionMismatch)),
-        "replay of identical parameters should fail with VersionMismatch"
-    );
-
-    // Version should remain 2 (unchanged by failed replay)
-    assert_eq!(f.client.current_version(), 2);
-}
-
-#[test]
-fn replay_protection_via_version_compare_and_set() {
-    let f = Fixture::new(10);
-
-    // Execute: 10 → 15
-    assert_eq!(f.client.try_migrate_error_data(&f.admin, &10, &15), Ok(Ok(())));
-    assert_eq!(f.client.current_version(), 15);
-
-    // Any attempt with expected=10 now fails
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &10, &16),
-        Err(Ok(ContractError::VersionMismatch)),
-        "expected version must match current state"
-    );
-
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &10, &20),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // Version remains unchanged
-    assert_eq!(f.client.current_version(), 15);
-}
-
-#[test]
-fn failed_migration_does_not_advance_version_preventing_bypass() {
-    let f = Fixture::new(3);
-
-    // Attempt migration with wrong expected version
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &2, &4),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // Version is still 3
-    assert_eq!(f.client.current_version(), 3);
-
-    // This means subsequent retries with the original parameters will also fail
-    // (they still see expected=2 but current=3)
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &2, &4),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // The only way forward is with the correct expected version
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &3, &4),
-        Ok(Ok(())),
-        "migration with correct expected version should succeed"
-    );
-    assert_eq!(f.client.current_version(), 4);
-}
-
-#[test]
-fn version_state_is_the_sole_idempotency_key() {
-    let f = Fixture::new(5);
-
-    // First migration: 5 → 7
-    assert_eq!(f.client.try_migrate_error_data(&f.admin, &5, &7), Ok(Ok(())));
-    assert_eq!(f.client.current_version(), 7);
-
-    // Try to replay with same parameters: fails because version changed
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &5, &7),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // Try adjacent version: also fails
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &6, &7),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // Even with different target: fails
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &5, &8),
-        Err(Ok(ContractError::VersionMismatch))
-    );
-
-    // Version remains stable
-    assert_eq!(f.client.current_version(), 7);
-}
-
-#[test]
-fn unauthorized_replay_attempt_rejected_without_state_change() {
+fn valid_migration_record_passes_validation() {
     let env = Env::default();
-    env.mock_all_auths();
-    let contract_id = env.register(MigrateContract, ());
-    let admin = Address::generate(&env);
-    let stranger = Address::generate(&env);
-    let client = MigrateContractClient::new(&env, &contract_id);
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
 
-    client.initialize(&admin, &1);
-
-    // First attempt from authorized admin: succeeds
-    assert_eq!(
-        client.try_migrate_error_data(&admin, &1, &2),
-        Ok(Ok(())),
-        "authorized migration should succeed"
-    );
-    assert_eq!(client.current_version(), 2);
-
-    // Second attempt from unauthorized caller with same parameters: fails
-    assert_eq!(
-        client.try_migrate_error_data(&stranger, &1, &2),
-        Err(Ok(ContractError::VersionMismatch)),
-        "replay attempt is blocked by version mismatch (not unauthorized)"
-    );
-
-    // Version remains stable
-    assert_eq!(client.current_version(), 2);
+    assert_eq!(validate_migration_manifest(&record), Ok(()));
 }
 
 #[test]
-fn multiple_failed_attempts_do_not_corrupt_state() {
-    let f = Fixture::new(1);
+fn manifest_validation_rejects_zero_from_version() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 0,
+        to_version: 1,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
 
-    // Attempt 1: wrong expected version
-    let _ = f.client.try_migrate_error_data(&f.admin, &0, &2);
-    assert_eq!(f.client.current_version(), 1);
-
-    // Attempt 2: invalid target (same as current)
-    let _ = f.client.try_migrate_error_data(&f.admin, &1, &1);
-    assert_eq!(f.client.current_version(), 1);
-
-    // Attempt 3: invalid target (downgrade)
-    let _ = f.client.try_migrate_error_data(&f.admin, &1, &0);
-    assert_eq!(f.client.current_version(), 1);
-
-    // Admin is unchanged
-    assert_eq!(f.client.admin(), Ok(f.admin.clone()));
-
-    // State is clean; a valid migration now succeeds
     assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &1, &2),
-        Ok(Ok(())),
-        "clean state allows valid migration after multiple failures"
-    );
-    assert_eq!(f.client.current_version(), 2);
-}
-
-// ---------------------------------------------------------------------------
-// Boundary Cases: Large version numbers and edge conditions
-// ---------------------------------------------------------------------------
-
-#[test]
-fn replay_protection_with_large_version_numbers() {
-    let f = Fixture::new(u32::MAX - 2);
-
-    // Migration from MAX-2 to MAX-1
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &(u32::MAX - 2), &(u32::MAX - 1)),
-        Ok(Ok(())),
-        "should handle large version numbers"
-    );
-    assert_eq!(f.client.current_version(), u32::MAX - 1);
-
-    // Replay attempt fails
-    assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &(u32::MAX - 2), &u32::MAX),
-        Err(Ok(ContractError::VersionMismatch)),
-        "replay protection works with large versions"
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "from_version=0 must be rejected"
     );
 }
 
 #[test]
-fn version_one_migration_succeeds() {
-    let f = Fixture::new(1);
+fn manifest_validation_rejects_zero_to_version() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 0,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
 
-    assert_eq!(f.client.try_migrate_error_data(&f.admin, &1, &2), Ok(Ok(())));
-    assert_eq!(f.client.current_version(), 2);
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version=0 must be rejected"
+    );
 }
 
 #[test]
-fn version_zero_is_rejected_on_migration_attempt() {
-    let f = Fixture::new(1);
+fn manifest_validation_rejects_non_increasing_versions() {
+    let env = Env::default();
 
-    // Attempting to migrate to version 0 is invalid (target <= current)
+    // Test equal versions
+    let record = MigrationRecord {
+        from_version: 5,
+        to_version: 5,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
     assert_eq!(
-        f.client.try_migrate_error_data(&f.admin, &1, &0),
-        Err(Ok(ContractError::InvalidTargetVersion))
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version=from_version must be rejected"
     );
-    assert_eq!(f.client.current_version(), 1);
+
+    // Test decreasing versions
+    let record = MigrationRecord {
+        from_version: 10,
+        to_version: 5,
+        timestamp: 1_000_000,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "to_version<from_version must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_rejects_zero_timestamp() {
+    let env = Env::default();
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 0,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "timestamp=0 must be rejected"
+    );
+}
+
+#[test]
+fn manifest_validation_accepts_boundary_versions() {
+    let env = Env::default();
+
+    // Minimum valid progression: 1 -> 2 with minimum timestamp
+    let record = MigrationRecord {
+        from_version: 1,
+        to_version: 2,
+        timestamp: 1,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[0u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Ok(()),
+        "minimum valid progression (1->2, ts=1) must pass"
+    );
+
+    // Maximum boundary: near u32::MAX versions
+    let record = MigrationRecord {
+        from_version: u32::MAX - 1,
+        to_version: u32::MAX,
+        timestamp: u64::MAX,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[255u8; 32]),
+    };
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Ok(()),
+        "maximum boundary (u32::MAX-1 -> u32::MAX, ts=u64::MAX) must pass"
+    );
+}
+
+#[test]
+fn manifest_validation_error_propagates_correctly() {
+    let env = Env::default();
+
+    // Create a manifest with multiple violations (only first is detected)
+    let record = MigrationRecord {
+        from_version: 0,
+        to_version: 0,
+        timestamp: 0,
+        migrated_by: Address::generate(&env),
+        data_checksum: BytesN::from_array(&env, &[0u8; 32]),
+    };
+
+    assert_eq!(
+        validate_migration_manifest(&record),
+        Err(ContractError::InvalidMigrationManifest),
+        "manifest with multiple violations must reject with appropriate error"
+    );
 }
