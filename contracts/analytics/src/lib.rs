@@ -130,6 +130,10 @@ impl Analytics {
     /// The supplied timestamp must be within [`MAX_TIMESTAMP_DRIFT_SECONDS`] of
     /// the current ledger time; timestamps outside that window are rejected with
     /// [`ContractError::ValueOutOfRange`].
+    ///
+    /// Timestamps must be monotonically non-decreasing (each new timestamp must be
+    /// greater than or equal to the previous recorded timestamp). Violations are
+    /// rejected with [`ContractError::InvalidState`].
     pub fn record_metric_at(
         env: Env,
         metric: Symbol,
@@ -171,6 +175,10 @@ impl Analytics {
     /// The supplied timestamp must be within [`MAX_TIMESTAMP_DRIFT_SECONDS`] of
     /// the current ledger time; timestamps outside that window are rejected with
     /// [`ContractError::ValueOutOfRange`].
+    ///
+    /// Timestamps must be monotonically non-decreasing (each new timestamp must be
+    /// greater than or equal to the previous recorded timestamp). Violations are
+    /// rejected with [`ContractError::InvalidState`].
     pub fn record_market_metric_at(
         env: Env,
         market_id: Symbol,
@@ -401,6 +409,14 @@ impl Analytics {
     /// occurs.  This prevents the store from ever exceeding `max_capacity`:
     /// the N-th call fills the stream to exactly `max_capacity`, and the
     /// (N+1)-th call returns `StoreFull` with the stream state unchanged.
+    ///
+    /// # Monotonicity guarantee
+    ///
+    /// Each new timestamp must be greater than or equal to the timestamp of
+    /// the previously recorded point. The check is performed by comparing
+    /// against `latest_timestamp` in the `MetricSummary` **before** any
+    /// storage write, ensuring that any timestamp violation is rejected with
+    /// the stream state unchanged.
     fn store_point(
         env: &Env,
         points_key: &DataKey,
@@ -426,6 +442,14 @@ impl Analytics {
         // Capacity guard: must come before any storage mutation.
         if current_count >= max_capacity {
             return Err(ContractError::StoreFull);
+        }
+
+        // Monotonicity guard: check that the new timestamp is >= the latest timestamp.
+        // This is performed before any storage write to ensure atomicity.
+        if let Some(s) = summary.as_ref() {
+            if timestamp < s.latest_timestamp {
+                return Err(ContractError::InvalidState);
+            }
         }
 
         // All checks passed — perform the writes.
