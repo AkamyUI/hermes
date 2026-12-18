@@ -23,3 +23,7 @@ path = "tests/error_tests.rs"
 [[test]]
 name = "init_validation_tests"
 path = "tests/init_validation_tests.rs"
+
+[[test]]
+name = "tie_resolution_comprehensive"
+path = "tests/tie_resolution_comprehensive.rs"
