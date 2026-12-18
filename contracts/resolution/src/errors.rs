@@ -40,6 +40,10 @@ pub enum ContractError {
     /// Markets contract version changed between initialization and a resolution call.
     /// Thrown when the live `version()` no longer matches the value stored at initialization.
     MarketsVersionMismatch = 13,
+    /// Configured TTL constants exceed the network's maximum entry TTL; thrown at initialization.
+    TtlExceedsNetworkMax = 14,
+    /// Oracle address is not present in the configured oracle registry.
+    OracleNotRegistered = 15,
 }
 
 #[cfg(test)]
@@ -62,5 +66,7 @@ mod tests {
         assert_eq!(ContractError::InvalidWinningOutcomes as u32, 11);
         assert_eq!(ContractError::MarketsContractInvalid as u32, 12);
         assert_eq!(ContractError::MarketsVersionMismatch as u32, 13);
+        assert_eq!(ContractError::TtlExceedsNetworkMax as u32, 14);
+        assert_eq!(ContractError::OracleNotRegistered as u32, 15);
     }
 }
