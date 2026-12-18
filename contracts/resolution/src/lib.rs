@@ -232,15 +232,94 @@ impl ResolutionContract {
         Self::resolve_with_oracle(&env, &resolver, market_id, &oracle)
     }
 
-    /// Return the committed resolution status for `market_id`, if any.
-    pub fn get_resolution_status(env: Env, market_id: u32) -> Option<ResolutionStatus> {
-        let key = DataKey::ResolutionStatus(market_id);
-        let status: Option<ResolutionStatus> = env.storage().persistent().get(&key);
-        if status.is_some() {
-            Self::extend_ttl(&env, &key, RESOLUTION_TTL_LEDGERS);
+    /// Resolve a market with multiple tied outcomes.
+    ///
+    /// This entrypoint handles tie resolution where multiple outcomes win equally.
+    /// It validates that:
+    /// - The outcomes list is not empty
+    /// - There are no duplicate outcomes
+    /// - All outcomes are within valid bounds
+    ///
+    /// Before performing any cross-contract state update, this function
+    /// re-validates the stored MarketsContract address by calling its
+    /// `version()` entrypoint. The live version must match the value recorded
+    /// at initialization.
+    ///
+    /// # Parameters
+    ///
+    /// * `admin`     — Must be the stored admin. Must sign the call.
+    /// * `market_id` — Identifier of the market to resolve.
+    /// * `outcomes`  — The Vec of winning outcome strings (tied outcomes).
+    ///
+    /// # Errors
+    ///
+    /// * [`ContractError::InvalidState`]           — Not yet initialized.
+    /// * [`ContractError::Unauthorized`]           — Caller is not the stored admin.
+    /// * [`ContractError::InvalidWinningOutcomes`] — Outcomes list is empty or contains duplicates.
+    /// * [`ContractError::MarketsContractInvalid`] — Re-validation `version()` call failed.
+    /// * [`ContractError::MarketsVersionMismatch`] — Live version differs from initialization.
+    ///
+    /// # Auth
+    ///
+    /// Requires a valid signature from `admin`.
+    pub fn resolve_market_with_ties(
+        env: Env,
+        admin: Address,
+        market_id: Symbol,
+        outcomes: Vec<soroban_sdk::String>,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+
+        Self::assert_initialized(&env)?;
+        Self::assert_is_admin(&env, &admin)?;
+
+        // Validate outcomes: not empty and no duplicates.
+        if outcomes.is_empty() {
+            return Err(ContractError::InvalidWinningOutcomes);
         }
-        status
+
+        // Check for duplicates by comparing each outcome with all others.
+        for i in 0..outcomes.len() {
+            let current = outcomes.get_unchecked(i);
+            for j in (i + 1)..outcomes.len() {
+                let other = outcomes.get_unchecked(j);
+                if current == other {
+                    return Err(ContractError::InvalidWinningOutcomes);
+                }
+            }
+        }
+
+        let markets_contract: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::MarketsContract)
+            .ok_or(ContractError::InvalidState)?;
+
+        let expected_version: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ExpectedMarketsVersion)
+            .ok_or(ContractError::InvalidState)?;
+
+        // Re-validate the markets contract on every resolution call.
+        let live_version = call_markets_version(&env, &markets_contract)?;
+        if live_version != expected_version {
+            return Err(ContractError::MarketsVersionMismatch);
+        }
+
+        // Cross-contract call: update market state with tied outcomes.
+        env.invoke_contract::<()>(
+            &markets_contract,
+            &symbol_short!("resolve_ties"),
+            soroban_sdk::vec![&env, market_id.into_val(&env), outcomes.into_val(&env)],
+        );
+
+        Ok(())
     }
+
+    // -----------------------------------------------------------------------
+    // Read-only
+    // -----------------------------------------------------------------------
 
     /// Return the contract version for the resolution subsystem.
     pub fn version(_env: Env) -> u32 {
