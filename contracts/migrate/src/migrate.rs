@@ -21,7 +21,47 @@
 
 use soroban_sdk::{Address, Env};
 
-use crate::{ContractError, DataKey};
+use crate::{ContractError, DataKey, MigrationRecord};
+
+/// Validates a migration manifest (MigrationRecord) for schema correctness.
+///
+/// # Schema Rules
+///
+/// - `from_version` must be greater than 0 (versions start at 1)
+/// - `to_version` must be greater than 0
+/// - `to_version` must be strictly greater than `from_version`
+/// - `timestamp` must be greater than 0 (non-zero Unix timestamp requirement)
+/// - `data_checksum` has fixed 32-byte size (enforced by type)
+///
+/// # Errors
+///
+/// Returns [`ContractError::InvalidMigrationManifest`] if any validation rule
+/// is violated.
+pub fn validate_migration_manifest(
+    record: &MigrationRecord,
+) -> Result<(), ContractError> {
+    // Validate from_version: must be positive
+    if record.from_version == 0 {
+        return Err(ContractError::InvalidMigrationManifest);
+    }
+
+    // Validate to_version: must be positive
+    if record.to_version == 0 {
+        return Err(ContractError::InvalidMigrationManifest);
+    }
+
+    // Validate version progression: to_version > from_version
+    if record.to_version <= record.from_version {
+        return Err(ContractError::InvalidMigrationManifest);
+    }
+
+    // Validate timestamp: must be non-zero
+    if record.timestamp == 0 {
+        return Err(ContractError::InvalidMigrationManifest);
+    }
+
+    Ok(())
+}
 
 /// Migrate error-related state from one version to the next.
 ///
@@ -114,6 +154,138 @@ fn reshape_errors(_env: &Env, from: u32, to: u32) -> Result<(), ContractError> {
 mod tests {
     use super::*;
     use soroban_sdk::testutils::Address as _;
+    use soroban_sdk::BytesN;
+
+    // =========================================================================
+    // Migration Manifest Schema Validation Tests
+    // =========================================================================
+
+    #[test]
+    fn valid_migration_manifest_passes_validation() {
+        let record = MigrationRecord {
+            from_version: 1,
+            to_version: 2,
+            timestamp: 1_000_000,
+            migrated_by: Address::generate(&Env::default()),
+            data_checksum: BytesN::from_array(&Env::default(), &[42u8; 32]),
+        };
+
+        assert_eq!(validate_migration_manifest(&record), Ok(()));
+    }
+
+    #[test]
+    fn rejects_zero_from_version() {
+        let env = Env::default();
+        let record = MigrationRecord {
+            from_version: 0,
+            to_version: 1,
+            timestamp: 1_000_000,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+        };
+
+        assert_eq!(
+            validate_migration_manifest(&record),
+            Err(ContractError::InvalidMigrationManifest)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_to_version() {
+        let env = Env::default();
+        let record = MigrationRecord {
+            from_version: 1,
+            to_version: 0,
+            timestamp: 1_000_000,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+        };
+
+        assert_eq!(
+            validate_migration_manifest(&record),
+            Err(ContractError::InvalidMigrationManifest)
+        );
+    }
+
+    #[test]
+    fn rejects_to_version_equal_to_from_version() {
+        let env = Env::default();
+        let record = MigrationRecord {
+            from_version: 5,
+            to_version: 5,
+            timestamp: 1_000_000,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+        };
+
+        assert_eq!(
+            validate_migration_manifest(&record),
+            Err(ContractError::InvalidMigrationManifest)
+        );
+    }
+
+    #[test]
+    fn rejects_to_version_less_than_from_version() {
+        let env = Env::default();
+        let record = MigrationRecord {
+            from_version: 10,
+            to_version: 5,
+            timestamp: 1_000_000,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+        };
+
+        assert_eq!(
+            validate_migration_manifest(&record),
+            Err(ContractError::InvalidMigrationManifest)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_timestamp() {
+        let env = Env::default();
+        let record = MigrationRecord {
+            from_version: 1,
+            to_version: 2,
+            timestamp: 0,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[42u8; 32]),
+        };
+
+        assert_eq!(
+            validate_migration_manifest(&record),
+            Err(ContractError::InvalidMigrationManifest)
+        );
+    }
+
+    #[test]
+    fn accepts_boundary_version_values() {
+        let env = Env::default();
+        
+        // Boundary: from_version = 1, to_version = 2 (minimum progression)
+        let record = MigrationRecord {
+            from_version: 1,
+            to_version: 2,
+            timestamp: 1,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[0u8; 32]),
+        };
+        assert_eq!(validate_migration_manifest(&record), Ok(()));
+
+        // Boundary: large version numbers
+        let record = MigrationRecord {
+            from_version: u32::MAX - 1,
+            to_version: u32::MAX,
+            timestamp: u64::MAX,
+            migrated_by: Address::generate(&env),
+            data_checksum: BytesN::from_array(&env, &[255u8; 32]),
+        };
+        assert_eq!(validate_migration_manifest(&record), Ok(()));
+    }
+
+    // =========================================================================
+    // Migration State Transitions
+    // =========================================================================
 
     #[test]
     fn failed_migration_step_does_not_advance_version() {
